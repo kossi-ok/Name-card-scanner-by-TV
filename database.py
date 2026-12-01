@@ -1,6 +1,7 @@
 import sqlite3
 import os
-from typing import Optional, List, Dict, Any
+import re
+from typing import Optional, List, Dict, Any, Tuple
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "contacts.db")
 
@@ -128,3 +129,89 @@ def get_all_contacts_for_export(user_id: int) -> List[Dict[str, Any]]:
     rows = cursor.fetchall()
     conn.close()
     return [dict(row) for row in rows]
+
+def _clean_phone(phone: str) -> str:
+    """Extract digits only from phone string."""
+    return re.sub(r"\D", "", phone)
+
+def find_duplicate_contact(user_id: int, contact: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Checks if contact details already exist for this user.
+    Matches by:
+    1. Email address
+    2. Phone number (normalized digits)
+    3. Full name + Company
+    Returns (matching_contact_dict, reason_str) or (None, "")
+    """
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM contacts WHERE user_id = ?", (user_id,))
+    existing_contacts = [dict(row) for row in cursor.fetchall()]
+    conn.close()
+
+    if not existing_contacts:
+        return None, ""
+
+    new_emails = [e.strip().lower() for e in (contact.get("emails") if isinstance(contact.get("emails"), list) else (contact.get("emails") or "").split(",")) if e.strip()]
+    new_phones = [_clean_phone(p) for p in (contact.get("phones") if isinstance(contact.get("phones"), list) else (contact.get("phones") or "").split(",")) if _clean_phone(p)]
+    new_name = (contact.get("full_name") or "").strip().lower()
+    new_company = (contact.get("company") or "").strip().lower()
+
+    for exist in existing_contacts:
+        exist_emails = [e.strip().lower() for e in (exist.get("emails") or "").split(",") if e.strip()]
+        exist_phones = [_clean_phone(p) for p in (exist.get("phones") or "").split(",") if _clean_phone(p)]
+        exist_name = (exist.get("full_name") or "").strip().lower()
+        exist_company = (exist.get("company") or "").strip().lower()
+
+        # 1. Email match
+        for email in new_emails:
+            if email in exist_emails:
+                return exist, f"matching email '{email}'"
+
+        # 2. Phone match (matching digits, at least 7 digits)
+        for phone in new_phones:
+            for ex_phone in exist_phones:
+                if phone and ex_phone:
+                    if phone == ex_phone or (len(phone) >= 7 and len(ex_phone) >= 7 and (phone.endswith(ex_phone[-7:]) or ex_phone.endswith(phone[-7:]))):
+                        return exist, f"matching phone number"
+
+        # 3. Name & Company match
+        if new_name and exist_name and new_name == exist_name:
+            if new_company and exist_company and new_company == exist_company:
+                return exist, f"matching name & company '{exist['full_name']}'"
+            elif not new_company and not exist_company:
+                return exist, f"matching name '{exist['full_name']}'"
+
+    return None, ""
+
+def update_contact(user_id: int, contact_id: int, contact: Dict[str, Any]) -> bool:
+    """Updates an existing contact record with new information."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        UPDATE contacts 
+        SET full_name = ?,
+            job_title = ?,
+            company = ?,
+            phones = ?,
+            emails = ?,
+            website = ?,
+            address = ?,
+            notes = ?
+        WHERE user_id = ? AND id = ?
+    """, (
+        contact.get("full_name") or "Unknown Contact",
+        contact.get("job_title", ""),
+        contact.get("company", ""),
+        ", ".join(contact.get("phones", [])) if isinstance(contact.get("phones"), list) else contact.get("phones", ""),
+        ", ".join(contact.get("emails", [])) if isinstance(contact.get("emails"), list) else contact.get("emails", ""),
+        contact.get("website", ""),
+        contact.get("address", ""),
+        contact.get("notes", ""),
+        user_id,
+        contact_id
+    ))
+    affected = cursor.rowcount
+    conn.commit()
+    conn.close()
+    return affected > 0
